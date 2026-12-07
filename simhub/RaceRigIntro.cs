@@ -17,7 +17,7 @@ using SimHub.Plugins;
 namespace RaceRig.SimHub
 {
     [PluginName("RaceRig Intro")]
-    [PluginAuthor("RaceRig")]
+    [PluginAuthor("seateadk")]
     [PluginDescription("Starts the RaceRig TFT, Halo, audio and WLED intro from the rig button.")]
     public sealed class RaceRigIntro : IPlugin, IDataPlugin, IWPFSettingsV2
     {
