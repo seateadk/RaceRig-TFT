@@ -11,7 +11,7 @@ namespace RaceRig.SimHub
 {
     internal static class UpdateCheck
     {
-        internal const string Repository = "seateadk/RaceRig-TFT-SimHub";
+        internal const string Repository = "seateadk/RaceRig-TFT";
         internal static readonly Version PluginVersion = typeof(UpdateCheck).Assembly.GetName().Version;
 
         internal static Version LatestStable()
