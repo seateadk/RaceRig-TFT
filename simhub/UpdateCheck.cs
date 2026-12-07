@@ -5,7 +5,7 @@ using System.Net;
 using System.Reflection;
 using System.Web.Script.Serialization;
 
-[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.3.1.0")]
 
 namespace RaceRig.SimHub
 {

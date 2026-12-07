@@ -27,6 +27,15 @@ namespace RaceRig.SimHub
         private volatile string status = "Starter RaceRig";
         private volatile string audioStatus = "Venter på lyd";
         private volatile Version firmwareVersion;
+        private readonly object flashLock = new object();
+        private volatile FirmwareFlash pendingFlash;
+        private volatile bool flashBusy;
+        private volatile string connectedTftPort;
+        private volatile string flashStatus = "Flashning er tilgængelig, når TFT-controlleren har meldt klar.";
+        private Version expectedFirmware;
+        private string flashBackup;
+        private string flashPort;
+        private Stopwatch flashVerification;
         private volatile IntroPhase phase = IntroPhase.Waiting;
         private IntroAudio audioPlayer;
         private readonly LiveTelemetry telemetry = new LiveTelemetry();
@@ -39,6 +48,12 @@ namespace RaceRig.SimHub
         internal string Status { get { return status; } }
         internal string AudioStatus { get { return audioStatus; } }
         internal Version FirmwareVersion { get { return firmwareVersion; } }
+        internal string TftPort { get { return connectedTftPort; } }
+        internal string FlashStatus { get { return flashStatus; } }
+        internal bool CanFlash
+        {
+            get { return !flashBusy && phase == IntroPhase.Ready && connectedTftPort != null && firmwareVersion != null; }
+        }
         internal IntroPhase Phase { get { return phase; } }
 
         private static string AssetFolder
@@ -80,8 +95,17 @@ namespace RaceRig.SimHub
             string lastError = null;
             while (!stopping.WaitOne(0))
             {
+                FirmwareFlash flash = pendingFlash;
+                if (flash != null)
+                {
+                    pendingFlash = null;
+                    RunFlash(flash);
+                    continue;
+                }
+                CheckFlashDeadline();
                 IntroSettings active = settings;
                 firmwareVersion = null;
+                connectedTftPort = null;
                 SetStatus(IntroPhase.Waiting, "Søger efter TFT-controlleren");
                 try
                 {
@@ -92,8 +116,11 @@ namespace RaceRig.SimHub
                         port.Open();
                         SetStatus(IntroPhase.Waiting, "Venter på TFT-svar på " + portName);
                         var intro = new IntroController(port, audioPlayer, active, SetStatus);
-                        intro.Run(stopping, () => ReferenceEquals(active, settings), TakeAction, telemetry.Read,
-                            version => firmwareVersion = version);
+                        intro.Run(stopping, () =>
+                        {
+                            CheckFlashDeadline();
+                            return ReferenceEquals(active, settings) && pendingFlash == null;
+                        }, TakeAction, telemetry.Read, version => ReportFirmware(portName, version));
                     }
                     lastError = null;
                 }
@@ -105,12 +132,13 @@ namespace RaceRig.SimHub
                 }
                 Interlocked.Exchange(ref pending, 0);
                 // Apply settings immediately. Back off only when retrying the same configuration.
-                if (ReferenceEquals(active, settings)) stopping.WaitOne(2000);
+                if (pendingFlash == null && ReferenceEquals(active, settings)) stopping.WaitOne(2000);
             }
         }
 
         internal void ApplySettings(IntroSettings next)
         {
+            if (flashBusy) throw new InvalidOperationException("Vent, til TFT-opdateringen er færdig.");
             next.Validate();
             this.SaveCommonSettings("IntroSettings", next);
             if (next.Matches(settings)) return;
@@ -133,12 +161,77 @@ namespace RaceRig.SimHub
 
         internal void Request(IntroAction action)
         {
-            Interlocked.Exchange(ref pending, (int)action);
+            lock (flashLock)
+                if (!flashBusy) Interlocked.Exchange(ref pending, (int)action);
         }
 
         private IntroAction TakeAction()
         {
-            return (IntroAction)Interlocked.Exchange(ref pending, 0);
+            lock (flashLock)
+                return flashBusy ? IntroAction.None : (IntroAction)Interlocked.Exchange(ref pending, 0);
+        }
+
+        internal void QueueFlash(FirmwareImage image, string esptool, string confirmedPort, Version confirmedVersion)
+        {
+            lock (flashLock)
+            {
+                if (!CanFlash || pending != 0 ||
+                    !string.Equals(connectedTftPort, confirmedPort, StringComparison.OrdinalIgnoreCase) ||
+                    !Equals(firmwareVersion, confirmedVersion))
+                    throw new InvalidOperationException("TFT-forbindelsen har ændret sig. Vent på klar og åbn flashmenuen igen.");
+                var flash = new FirmwareFlash(image, confirmedPort, esptool);
+                flashBusy = true;
+                flashStatus = "Frigiver " + flash.Port + "…";
+                pendingFlash = flash;
+            }
+        }
+
+        private void RunFlash(FirmwareFlash flash)
+        {
+            firmwareVersion = null;
+            connectedTftPort = null;
+            SetStatus(IntroPhase.Waiting, "TFT-firmware opdateres på " + flash.Port);
+            try
+            {
+                flashBackup = flash.Run(message => flashStatus = message, () => stopping.WaitOne(0));
+                flashPort = flash.Port;
+                expectedFirmware = flash.Image.Version;
+                flashVerification = Stopwatch.StartNew();
+                flashStatus = "Flash verificeret. Venter på TFT'ens versionssvar…";
+            }
+            catch (Exception error)
+            {
+                flashStatus = "Flashning afbrudt. " + error.Message;
+                flashBusy = false;
+                Log(flashStatus);
+            }
+        }
+
+        private void ReportFirmware(string portName, Version version)
+        {
+            connectedTftPort = portName;
+            firmwareVersion = version;
+            if (expectedFirmware == null || !string.Equals(portName, flashPort, StringComparison.OrdinalIgnoreCase)) return;
+            string versionText = version.ToString(3);
+            string result = version.Equals(expectedFirmware)
+                ? "TFT " + versionText + " er bekræftet."
+                : "TFT svarer " + versionText + ". Forventede " + expectedFirmware.ToString(3) + ".";
+            FinishVerification(result);
+        }
+
+        private void CheckFlashDeadline()
+        {
+            if (flashVerification != null && flashVerification.Elapsed.TotalSeconds >= 20)
+                FinishVerification("Flash verificeret af esptool. TFT'ens versionssvar udeblev.");
+        }
+
+        private void FinishVerification(string result)
+        {
+            flashStatus = result + " Backup: " + flashBackup;
+            expectedFirmware = null;
+            flashVerification = null;
+            flashBusy = false;
+            Log(flashStatus);
         }
 
         private void SetStatus(IntroPhase nextPhase, string message)
@@ -206,6 +299,7 @@ namespace RaceRig.SimHub
         private Mode mode;
         private bool liveFirmware;
         private bool liveShown;
+        private bool packLogosReady;
         private long started;
         private int nextCue;
 
@@ -225,6 +319,10 @@ namespace RaceRig.SimHub
             long nextPing = 0;
             long nextFrame = 0;
             long deadline = 8000;
+            long firstReadyAt = 0;
+            bool needsPack = IntroSettings.IsPackLogo(settings.FirstLogo) || IntroSettings.IsPackLogo(settings.SecondLogo);
+            bool canStart = !needsPack;
+            bool mediaFirmware = false;
             const int maxReplyLength = 192;
             var line = new StringBuilder(maxReplyLength);
             bool discard = false;
@@ -256,13 +354,14 @@ namespace RaceRig.SimHub
                             {
                                 Send("IDLE");
                                 Send("STATUS");
-                                Report(IntroPhase.Ready, "RIG READY");
-                                RaceRigIntro.Log("RIG READY on " + port.PortName);
+                                firstReadyAt = clock.ElapsedMilliseconds;
+                                Report(canStart ? IntroPhase.Ready : IntroPhase.Waiting, canStart ? "RIG READY" : "Forbereder intropakke");
                             }
                             connected = true;
                             deadline = clock.ElapsedMilliseconds + 4000;
                         }
                         else if (cue == "RACERIG LIVE READY") liveFirmware = true;
+                        else if (cue == "RACERIG MEDIA READY") mediaFirmware = true;
                         else if (cue.StartsWith("RACERIG TFT ", StringComparison.Ordinal))
                         {
                             const int start = 12;
@@ -271,12 +370,35 @@ namespace RaceRig.SimHub
                             Version version;
                             if (UpdateCheck.TryVersion(token, out version)) reportVersion(version);
                         }
-                        else if (connected && cue == "RACE START" && mode == Mode.Idle) Start();
+                        else if (connected && canStart && cue == "RACE START" && mode == Mode.Idle) Start();
                         else if (connected && cue == "RACE CANCEL") CancelButton();
+                    }
+                    if (connected && !canStart && (mediaFirmware || now - firstReadyAt >= 700))
+                    {
+                        string ready = "TFT 1.3 kræves til pakkelogoer";
+                        if (mediaFirmware)
+                        {
+                            Report(IntroPhase.Waiting, "Sender pakkelogoer til TFT");
+                            try
+                            {
+                                IntroPack.Load(settings.PackFolder).SendLogos(port, () => !stopping.WaitOne(0) && currentSettings());
+                                packLogosReady = true;
+                                ready = "RIG READY · Pakkelogoer indlæst";
+                            }
+                            catch (OperationCanceledException) { return; }
+                            catch (Exception error)
+                            {
+                                ready = "Pakkelogoer kunne ikke indlæses: " + error.Message;
+                                RaceRigIntro.Log(ready);
+                            }
+                            deadline = clock.ElapsedMilliseconds + 4000;
+                        }
+                        canStart = true;
+                        Report(IntroPhase.Ready, ready);
                     }
                     if (clock.ElapsedMilliseconds >= deadline)
                         throw new IOException("TFT’en svarede ikke på " + port.PortName + ".");
-                    if (connected) HandleAction(takeAction());
+                    if (connected && canStart) HandleAction(takeAction());
                     Tick();
                     if (mode == Mode.Race && liveFirmware && now >= nextFrame)
                     {
@@ -385,6 +507,7 @@ namespace RaceRig.SimHub
         private void ShowLogo(string selected, string fallback)
         {
             if (selected == "NONE") return;
+            if (IntroSettings.IsPackLogo(selected) && !packLogosReady) selected = fallback;
             Send(IntroSettings.IsLogo(selected) ? selected : fallback);
         }
 

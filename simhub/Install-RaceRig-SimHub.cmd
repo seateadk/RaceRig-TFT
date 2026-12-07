@@ -19,7 +19,8 @@ mkdir "%RIG_BUILD%" || goto Failed
 "%RIG_FRAMEWORK%\csc.exe" /nologo /codepage:65001 /target:library /optimize+ /out:"%RIG_BUILD%\RaceRig.Intro.dll" ^
  /lib:"%RIG_FRAMEWORK%\WPF" /reference:WindowsBase.dll /reference:PresentationCore.dll /reference:PresentationFramework.dll /reference:System.Xaml.dll ^
  /reference:"%RIG_SIMHUB%\SimHub.Plugins.dll" /reference:"%RIG_SIMHUB%\SimHub.Logging.dll" /reference:"%RIG_SIMHUB%\log4net.dll" /reference:"%RIG_SIMHUB%\GameReaderCommon.dll" ^
- /reference:System.Management.dll /reference:System.Web.Extensions.dll RaceRigIntro.cs IntroMenu.cs IntroAudio.cs LiveTelemetry.cs UpdateCheck.cs
+ /reference:System.Management.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll ^
+ RaceRigIntro.cs IntroMenu.cs IntroAudio.cs LiveTelemetry.cs UpdateCheck.cs IntroPack.cs FirmwareFlash.cs
 if errorlevel 1 goto Failed
 
 set "RIG_DATA=%RIG_SIMHUB%\RaceRig.Intro"

@@ -10,6 +10,7 @@
 #include "MatrixTest.h"
 #else
 #include "DriveMatrix.h"
+#include "IntroMedia.h"
 
 #endif
 
@@ -25,6 +26,7 @@ Adafruit_ST7789 display(&SPI, kCs, kDc, kReset);
 Telemetry telemetry;
 #ifndef RACERIG_MATRIX_TEST
 DriveMatrix driveMatrix;
+IntroMedia introMedia;
 enum class CompanionPhase { Off, Ready, Intro, Race };
 CompanionPhase companionPhase = CompanionPhase::Off;
 uint32_t lastHostPing = 0;
@@ -135,7 +137,7 @@ void readSerial(uint32_t now) {
                 applySession();
                 break;
             case Telemetry::Event::Status:
-                Serial.printf("RACERIG TFT 1.2.1 PAGE=%s MODE=%s LINK=%s",
+                Serial.printf("RACERIG TFT 1.3 PAGE=%s MODE=%s LINK=%s",
                               kPages[static_cast<int>(activePage())],
                               manualPage == Page::Unknown ? "AUTO" : "MANUAL",
                               telemetry.live(now) ? "LIVE" : "WAITING");
@@ -197,19 +199,35 @@ void companionText(const char* label, uint16_t color = ST77XX_WHITE) {
     textAt((display.width() - static_cast<int>(strlen(label)) * 18) / 2, 106, label, 3, color);
 }
 
+void companionLogo(const uint8_t* pixels, uint16_t width, uint16_t height, uint16_t background) {
+    display.fillScreen(background);
+    display.startWrite();
+    display.setAddrWindow((display.width() - width) / 2, (display.height() - height) / 2, width, height);
+    uint16_t row[320];
+    const size_t stride = width * sizeof(uint16_t);
+    for (uint16_t y = 0; y < height; ++y) {
+        memcpy(row, pixels + y * stride, stride);
+        display.writePixels(row, width, true, true);
+    }
+    display.endWrite();
+}
+
 void handleCompanion(const char* cue, uint32_t now) {
     if (strcmp(cue, "PING") == 0) {
         if (companionPhase == CompanionPhase::Off) companionPhase = CompanionPhase::Race;
         lastHostPing = now;
         Serial.println("RACERIG READY");
         Serial.println("RACERIG LIVE READY");
+        Serial.println("RACERIG MEDIA READY");
         return;
     }
     if (companionPhase == CompanionPhase::Off) return;
+    if (companionPhase == CompanionPhase::Ready && introMedia.receive(cue)) return;
 
     if (strcmp(cue, "RACE") == 0 || strcmp(cue, "IDLE") == 0) {
         const bool idle = strcmp(cue, "IDLE") == 0;
         companionPhase = idle ? CompanionPhase::Ready : CompanionPhase::Race;
+        introMedia.abort();
         haloPulsing = false;
         menuOpen = false;
         renderedPage = Page::Unknown;
@@ -218,7 +236,11 @@ void handleCompanion(const char* cue, uint32_t now) {
         return;
     }
 
-    if (strcmp(cue, "TITLE") == 0) companionText("RACE RIG");
+    if (strcmp(cue, "PACK1") == 0 || strcmp(cue, "PACK2") == 0) {
+        const auto& logo = introMedia.logo(cue[4] - '0');
+        if (logo.ready) companionLogo(logo.pixels.get(), logo.width, logo.height, ST77XX_BLACK);
+        else companionText("RACE RIG");
+    } else if (strcmp(cue, "TITLE") == 0) companionText("RACE RIG");
     else if (strcmp(cue, "CHECK") == 0) companionText("SYSTEM CHECK");
     else if (strcmp(cue, "READY") == 0) companionText("READY TO RACE");
     else if (strcmp(cue, "GREEN") == 0) companionText("START", ST77XX_GREEN);
@@ -235,6 +257,7 @@ void handleCompanion(const char* cue, uint32_t now) {
 void updateCompanion(uint32_t now) {
     if (companionPhase != CompanionPhase::Off && now - lastHostPing >= 4000) {
         companionPhase = CompanionPhase::Off;
+        introMedia.abort();
         haloPulsing = false;
         renderedPage = Page::Unknown;
         telemetry.clear();
@@ -378,7 +401,7 @@ void setup() {
     driveMatrix.begin();
 #endif
     drawDashboard(millis());
-    Serial.println("RACERIG TFT 1.2.1 READY");
+    Serial.println("RACERIG TFT 1.3 READY");
 }
 
 void loop() {

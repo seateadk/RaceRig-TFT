@@ -19,6 +19,8 @@ namespace RaceRig.SimHub
         public string FirstLogo { get; set; }
         public string SecondLogo { get; set; }
         public string SoundFile { get; set; }
+        public string PackFolder { get; set; }
+        public string PackName { get; set; }
 
         public IntroSettings()
         {
@@ -43,13 +45,22 @@ namespace RaceRig.SimHub
                 throw new ArgumentException("Skriv WLED-adressen som fx http://wled.local.");
             if (!IsLogo(FirstLogo) || !IsLogo(SecondLogo))
                 throw new ArgumentException("Vælg et logo til hver plads i introen.");
+            if (IsPackLogo(FirstLogo) || IsPackLogo(SecondLogo))
+            {
+                IntroPack pack = IntroPack.Load(PackFolder);
+                if (pack == null || ((!pack.HasFirst) && (FirstLogo == "PACK1" || SecondLogo == "PACK1")) ||
+                    ((!pack.HasSecond) && (FirstLogo == "PACK2" || SecondLogo == "PACK2")))
+                    throw new ArgumentException("Importér en pakke, der indeholder det valgte logo.");
+            }
             if (Audio) ValidateSound(SoundFile);
         }
 
         internal static bool IsLogo(string cue)
         {
-            return cue == "READY" || cue == "TITLE" || cue == "NONE";
+            return cue == "READY" || cue == "TITLE" || cue == "NONE" || IsPackLogo(cue);
         }
+
+        internal static bool IsPackLogo(string cue) { return cue == "PACK1" || cue == "PACK2"; }
 
         internal static void ValidateSound(string selection)
         {
@@ -64,7 +75,8 @@ namespace RaceRig.SimHub
         internal bool Matches(IntroSettings other)
         {
             return other != null && Port == other.Port && Wled == other.Wled && Audio == other.Audio &&
-                Lights == other.Lights && FirstLogo == other.FirstLogo && SecondLogo == other.SecondLogo && SoundFile == other.SoundFile;
+                Lights == other.Lights && FirstLogo == other.FirstLogo && SecondLogo == other.SecondLogo && SoundFile == other.SoundFile &&
+                PackFolder == other.PackFolder && PackName == other.PackName;
         }
     }
 
@@ -83,12 +95,21 @@ namespace RaceRig.SimHub
         private readonly TextBlock audioStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
         private readonly TextBlock versions = new TextBlock { TextWrapping = TextWrapping.Wrap };
         private readonly TextBlock updateStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        private readonly TextBlock flashStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        private readonly TextBlock packStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        private readonly Button importPack;
         private readonly Button checkUpdates;
+        private readonly Button flashFirmware;
+        private bool choosingFirmware;
+        private string esptoolPath;
+        private string flashSelectionError;
         private readonly TextBlock soundName = new TextBlock { TextWrapping = TextWrapping.Wrap };
         private readonly ComboBox firstLogo;
         private readonly ComboBox secondLogo;
         private readonly Button testAudio;
         private string soundFile;
+        private string packFolder;
+        private string packName;
         private readonly Button start;
         private readonly Button skip;
         private readonly Button reset;
@@ -103,6 +124,8 @@ namespace RaceRig.SimHub
             firstLogo = LogoSelector(settings.FirstLogo, "TITLE");
             secondLogo = LogoSelector(settings.SecondLogo, "READY");
             soundFile = settings.SoundFile ?? "";
+            packFolder = settings.PackFolder;
+            packName = settings.PackName;
             audio.IsChecked = settings.Audio;
             lights.IsChecked = settings.Lights;
             wled.IsEnabled = settings.Lights;
@@ -118,6 +141,15 @@ namespace RaceRig.SimHub
             checkUpdates.HorizontalAlignment = HorizontalAlignment.Left;
             panel.Children.Add(checkUpdates);
             panel.Children.Add(updateStatus);
+            flashFirmware = MakeButton("Flash TFT-firmware", FlashFirmware);
+            flashFirmware.HorizontalAlignment = HorizontalAlignment.Left;
+            panel.Children.Add(flashFirmware);
+            panel.Children.Add(flashStatus);
+            importPack = MakeButton("Importér intropakke", ImportPackage);
+            importPack.HorizontalAlignment = HorizontalAlignment.Left;
+            panel.Children.Add(importPack);
+            panel.Children.Add(packStatus);
+            ShowPackName();
 
             AddField(panel, "TFT COM-port", port);
             AddField(panel, "WLED-adresse", wled);
@@ -180,10 +212,53 @@ namespace RaceRig.SimHub
             Version firmware = plugin.FirmwareVersion;
             versions.Text = "Plugin " + UpdateCheck.PluginVersion.ToString(3) + " · TFT " +
                 (firmware == null ? "venter på versionssvar" : firmware.ToString(3));
+            flashFirmware.IsEnabled = plugin.CanFlash && !choosingFirmware;
+            flashStatus.Text = choosingFirmware ? "Kontrollerer firmwarepakken…" : flashSelectionError ?? plugin.FlashStatus;
             testAudio.IsEnabled = phase != IntroPhase.Playing;
             start.IsEnabled = phase == IntroPhase.Ready;
             skip.IsEnabled = phase == IntroPhase.Playing;
             reset.IsEnabled = phase == IntroPhase.Playing || phase == IntroPhase.Race;
+        }
+
+        private async void FlashFirmware()
+        {
+            string connectedPort = plugin.TftPort;
+            Version current = plugin.FirmwareVersion;
+            if (!plugin.CanFlash || connectedPort == null || current == null) return;
+            var package = new OpenFileDialog { Filter = "RaceRig TFT-firmware (*.zip)|*.zip", CheckFileExists = true };
+            if (package.ShowDialog() != true) return;
+            choosingFirmware = true;
+            flashSelectionError = null;
+            RefreshStatus();
+            try
+            {
+                string filename = package.FileName;
+                FirmwareImage image = await Task.Run(() => FirmwareImage.Open(filename));
+                if (!File.Exists(esptoolPath))
+                {
+                    var tool = new OpenFileDialog {
+                        Title = "Vælg Espressifs esptool.exe fra den udpakkede Windows-udgivelse",
+                        Filter = "Espressif esptool (esptool.exe)|esptool.exe", CheckFileExists = true
+                    };
+                    if (tool.ShowDialog() != true) return;
+                    esptoolPath = tool.FileName;
+                }
+                var confirm = MessageBox.Show("Flash TFT på " + connectedPort + " med version " +
+                    image.Version.ToString(3) + "? Den nuværende version er " + current.ToString(3) +
+                    ".\n\nPluginet tager en backup først. Lad SimHub køre, og lad USB-kablet sidde i, til flashningen er færdig.",
+                    "Flash RaceRig TFT", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+                if (confirm == MessageBoxResult.Yes) plugin.QueueFlash(image, esptoolPath, connectedPort, current);
+            }
+            catch (Exception error)
+            {
+                flashSelectionError = error.Message;
+                return;
+            }
+            finally
+            {
+                choosingFirmware = false;
+                RefreshStatus();
+            }
         }
 
         private async void CheckUpdates()
@@ -213,12 +288,7 @@ namespace RaceRig.SimHub
         {
             try
             {
-                plugin.ApplySettings(new IntroSettings {
-                    Port = port.Text.Trim(), Wled = wled.Text.Trim(),
-                    Audio = audio.IsChecked == true, Lights = lights.IsChecked == true,
-                    FirstLogo = (string)firstLogo.SelectedValue, SecondLogo = (string)secondLogo.SelectedValue,
-                    SoundFile = soundFile
-                });
+                plugin.ApplySettings(ReadSettings());
                 feedback.Text = "Indstillinger gemt";
             }
             catch (Exception error)
@@ -226,6 +296,50 @@ namespace RaceRig.SimHub
                 feedback.Text = error.Message;
             }
         }
+
+        private IntroSettings ReadSettings()
+        {
+            return new IntroSettings {
+                Port = port.Text.Trim(), Wled = wled.Text.Trim(),
+                Audio = audio.IsChecked == true, Lights = lights.IsChecked == true,
+                FirstLogo = (string)firstLogo.SelectedValue, SecondLogo = (string)secondLogo.SelectedValue,
+                SoundFile = soundFile, PackFolder = packFolder, PackName = packName
+            };
+        }
+
+        private async void ImportPackage()
+        {
+            var dialog = new OpenFileDialog { Filter = "RaceRig intropakke (*.zip)|*.zip", CheckFileExists = true };
+            if (dialog.ShowDialog() != true) return;
+            importPack.IsEnabled = false;
+            string filename = dialog.FileName;
+            try
+            {
+                IntroPack pack = await Task.Run(() => IntroPack.Import(filename));
+                IntroSettings next = ReadSettings();
+                next.PackFolder = pack.Folder;
+                next.PackName = pack.Name;
+                next.FirstLogo = pack.HasFirst ? "PACK1" : "NONE";
+                next.SecondLogo = pack.HasSecond ? "PACK2" : "NONE";
+                next.SoundFile = pack.Sound ?? "";
+                next.Audio = pack.Sound != null;
+                plugin.ApplySettings(next);
+
+                packFolder = next.PackFolder;
+                packName = next.PackName;
+                firstLogo.SelectedValue = next.FirstLogo;
+                secondLogo.SelectedValue = next.SecondLogo;
+                soundFile = next.SoundFile;
+                audio.IsChecked = next.Audio;
+                ShowPackName();
+                UpdateSoundName();
+                feedback.Text = "Pakken er importeret og gemt.";
+            }
+            catch (Exception error) { feedback.Text = error.Message; }
+            finally { importPack.IsEnabled = true; }
+        }
+
+        private void ShowPackName() { packStatus.Text = string.IsNullOrEmpty(packName) ? "" : "Intropakke: " + packName; }
 
         private void BrowseSound()
         {
@@ -256,6 +370,8 @@ namespace RaceRig.SimHub
             var selector = new ComboBox { SelectedValuePath = "Tag" };
             selector.Items.Add(new ComboBoxItem { Content = "Klar til start", Tag = "READY" });
             selector.Items.Add(new ComboBoxItem { Content = "RaceRig-titel", Tag = "TITLE" });
+            selector.Items.Add(new ComboBoxItem { Content = "Pakkelogo 1", Tag = "PACK1" });
+            selector.Items.Add(new ComboBoxItem { Content = "Pakkelogo 2", Tag = "PACK2" });
             selector.Items.Add(new ComboBoxItem { Content = "Ingen", Tag = "NONE" });
             selector.SelectedValue = IntroSettings.IsLogo(value) ? value : fallback;
             return selector;
