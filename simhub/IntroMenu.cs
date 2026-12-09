@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Ports;
 using System.Text.RegularExpressions;
@@ -100,7 +101,12 @@ namespace RaceRig.SimHub
         private readonly Button importPack;
         private readonly Button checkUpdates;
         private readonly Button flashFirmware;
+        private readonly Button updateFirmware;
+        private readonly Button openRelease;
+        private UpdateCheck.Release latestRelease;
+        private bool checkedOnOpen;
         private bool choosingFirmware;
+        private string firmwareWork;
         private string esptoolPath;
         private string flashSelectionError;
         private readonly TextBlock soundName = new TextBlock { TextWrapping = TextWrapping.Wrap };
@@ -138,12 +144,18 @@ namespace RaceRig.SimHub
             panel.Children.Add(status);
             panel.Children.Add(versions);
             checkUpdates = MakeButton("Søg efter opdateringer", CheckUpdates);
-            checkUpdates.HorizontalAlignment = HorizontalAlignment.Left;
-            panel.Children.Add(checkUpdates);
+            openRelease = MakeButton("Åbn plugin-udgivelse", OpenRelease);
+            var updateControls = new WrapPanel();
+            updateControls.Children.Add(checkUpdates);
+            updateControls.Children.Add(openRelease);
+            panel.Children.Add(updateControls);
             panel.Children.Add(updateStatus);
+            updateFirmware = MakeButton("Hent og flash TFT-firmware", UpdateFirmware);
             flashFirmware = MakeButton("Flash TFT-firmware", FlashFirmware);
-            flashFirmware.HorizontalAlignment = HorizontalAlignment.Left;
-            panel.Children.Add(flashFirmware);
+            var flashControls = new WrapPanel();
+            flashControls.Children.Add(updateFirmware);
+            flashControls.Children.Add(flashFirmware);
+            panel.Children.Add(flashControls);
             panel.Children.Add(flashStatus);
             importPack = MakeButton("Importér intropakke", ImportPackage);
             importPack.HorizontalAlignment = HorizontalAlignment.Left;
@@ -188,7 +200,17 @@ namespace RaceRig.SimHub
 
             timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
             timer.Tick += delegate { RefreshStatus(); };
-            Loaded += delegate { RefreshPorts(); RefreshStatus(); timer.Start(); };
+            Loaded += delegate
+            {
+                RefreshPorts();
+                RefreshStatus();
+                timer.Start();
+                if (!checkedOnOpen)
+                {
+                    checkedOnOpen = true;
+                    CheckUpdates();
+                }
+            };
             Unloaded += delegate { timer.Stop(); };
             RefreshStatus();
         }
@@ -210,10 +232,15 @@ namespace RaceRig.SimHub
             status.Text = plugin.Status;
             audioStatus.Text = plugin.AudioStatus;
             Version firmware = plugin.FirmwareVersion;
-            versions.Text = "Plugin " + UpdateCheck.PluginVersion.ToString(3) + " · TFT " +
+            versions.Text = "Plugin " + UpdateCheck.Label(UpdateCheck.PluginVersion, UpdateCheck.PluginPreview) + " · TFT " +
                 (firmware == null ? "venter på versionssvar" : firmware.ToString(3));
             flashFirmware.IsEnabled = plugin.CanFlash && !choosingFirmware;
-            flashStatus.Text = choosingFirmware ? "Kontrollerer firmwarepakken…" : flashSelectionError ?? plugin.FlashStatus;
+            bool onlineFirmware = latestRelease != null && latestRelease.Firmware != null;
+            updateFirmware.Visibility = onlineFirmware ? Visibility.Visible : Visibility.Collapsed;
+            updateFirmware.IsEnabled = onlineFirmware && flashFirmware.IsEnabled && firmware != null &&
+                UpdateCheck.IsNewer(latestRelease.Firmware, firmware);
+            openRelease.Visibility = latestRelease != null && latestRelease.HasNewPlugin ? Visibility.Visible : Visibility.Collapsed;
+            flashStatus.Text = choosingFirmware ? firmwareWork : flashSelectionError ?? plugin.FlashStatus;
             testAudio.IsEnabled = phase != IntroPhase.Playing;
             start.IsEnabled = phase == IntroPhase.Ready;
             skip.IsEnabled = phase == IntroPhase.Playing;
@@ -222,18 +249,33 @@ namespace RaceRig.SimHub
 
         private async void FlashFirmware()
         {
-            string connectedPort = plugin.TftPort;
-            Version current = plugin.FirmwareVersion;
-            if (!plugin.CanFlash || connectedPort == null || current == null) return;
             var package = new OpenFileDialog { Filter = "RaceRig TFT-firmware (*.zip)|*.zip", CheckFileExists = true };
             if (package.ShowDialog() != true) return;
+            string filename = package.FileName;
+            await PrepareFlash(() => FirmwareImage.Open(filename), "Kontrollerer firmwarepakken…");
+        }
+
+        private async void UpdateFirmware()
+        {
+            var release = latestRelease;
+            Version current = plugin.FirmwareVersion;
+            if (release == null || release.Firmware == null || current == null ||
+                !UpdateCheck.IsNewer(release.Firmware, current)) return;
+            await PrepareFlash(() => UpdateCheck.DownloadFirmware(release), "Henter TFT-firmware " + release.Firmware.ToString(3) + " fra GitHub…");
+        }
+
+        private async Task PrepareFlash(Func<FirmwareImage> loadImage, string progress)
+        {
+            string connectedPort = plugin.TftPort;
+            Version current = plugin.FirmwareVersion;
+            if (!plugin.CanFlash || connectedPort == null || current == null || choosingFirmware) return;
             choosingFirmware = true;
+            firmwareWork = progress;
             flashSelectionError = null;
             RefreshStatus();
             try
             {
-                string filename = package.FileName;
-                FirmwareImage image = await Task.Run(() => FirmwareImage.Open(filename));
+                FirmwareImage image = await Task.Run(loadImage);
                 if (!File.Exists(esptoolPath))
                 {
                     var tool = new OpenFileDialog {
@@ -252,7 +294,6 @@ namespace RaceRig.SimHub
             catch (Exception error)
             {
                 flashSelectionError = error.Message;
-                return;
             }
             finally
             {
@@ -263,25 +304,29 @@ namespace RaceRig.SimHub
 
         private async void CheckUpdates()
         {
+            if (!checkUpdates.IsEnabled) return;
             checkUpdates.IsEnabled = false;
             updateStatus.Text = "Søger på GitHub…";
             try
             {
-                Version latest = await Task.Run((Func<Version>)UpdateCheck.LatestStable);
-                if (latest == null)
+                latestRelease = await Task.Run((Func<UpdateCheck.Release>)UpdateCheck.Latest);
+                if (latestRelease == null)
                 {
-                    updateStatus.Text = "Der er endnu ingen offentlig stabil udgivelse.";
+                    updateStatus.Text = "Der er ingen tilgængelige RaceRig-udgivelser.";
                     return;
                 }
-                Version firmware = plugin.FirmwareVersion;
-                bool pluginNew = UpdateCheck.IsNewer(latest, UpdateCheck.PluginVersion);
-                bool firmwareNew = firmware != null && UpdateCheck.IsNewer(latest, firmware);
-                string available = pluginNew && firmwareNew ? "Plugin og TFT kan opdateres." :
-                    pluginNew ? "Pluginet kan opdateres." : firmwareNew ? "TFT kan opdateres." : "De rapporterede versioner er opdateret.";
-                updateStatus.Text = "Seneste stabile: " + latest.ToString(3) + " · " + available;
+                updateStatus.Text = "På GitHub: Plugin " + UpdateCheck.Label(latestRelease.Plugin, latestRelease.Preview) +
+                    (latestRelease.Firmware == null ? "" : " · TFT " + latestRelease.Firmware.ToString(3));
             }
             catch (Exception error) { updateStatus.Text = "Opdateringstjek fejlede: " + error.Message; }
-            finally { checkUpdates.IsEnabled = true; }
+            finally { checkUpdates.IsEnabled = true; RefreshStatus(); }
+        }
+
+        private void OpenRelease()
+        {
+            if (latestRelease == null) return;
+            try { Process.Start(latestRelease.Url); }
+            catch (Exception error) { updateStatus.Text = error.Message; }
         }
 
         private void Save()

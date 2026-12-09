@@ -23,6 +23,8 @@ The plugin checks the 4 MB ESP32 flash layout and saves a full backup to `%LOCAL
 
 A firmware ZIP contains only `firmware.bin` (the ESP32 application image that PlatformIO builds) and `firmware.json` at its root. The JSON uses `Schema` set to `1`, `Board` set to `"racerig-tft-esp32dev-4m"`, `Version` set to the version the TFT reports, and `Sha256` set to the hexadecimal SHA-256 of `firmware.bin`.
 
+When GitHub offers a newer TFT version, **Hent og flash TFT-firmware** downloads and validates the package before showing the same confirmation dialog as the local ZIP workflow. The controller must report its current version over USB.
+
 ## Intro packs
 
 Select **Importér intropakke** in SimHub and choose the ZIP. SimHub saves the package locally and sends its logos over USB to TFT firmware 1.3 at connection. Wait until the menu reports that the logos are loaded. The current COM port and WLED settings are used for each imported package.
@@ -43,6 +45,8 @@ Each logo uses big-endian RGB565 and can be up to 320 × 240 pixels. Together th
 
 ## Releases
 
-**Søg efter opdateringer** checks the latest stable GitHub release. The menu shows the installed plugin and TFT versions separately. Build and validate both on Windows and the rig before marking a release stable. Use immutable releases and keep plugin and firmware assets together under the same tag.
+**RaceRig Intro** checks GitHub when opened. **Søg efter opdateringer** checks again. The newest version can be a stable release (`v1.3.2`) or a preview (`v1.3.2-preview.1`). The tag tracks the plugin version. Name the firmware asset `RaceRig-TFT-X.Y.Z-firmware.zip` so the checker can compare its version independently. **Åbn plugin-udgivelse** opens the download page for a newer plugin. Install the plugin with SimHub closed.
+
+Build and validate both on Windows and the rig before marking a release stable. Use immutable releases and keep plugin and firmware assets together under the same tag.
 
 Do not copy personal rig media, network configuration, or ESP32 flash backups into this repository.

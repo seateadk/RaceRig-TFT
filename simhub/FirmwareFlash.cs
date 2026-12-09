@@ -20,6 +20,7 @@ namespace RaceRig.SimHub
     internal sealed class FirmwareImage
     {
         internal const int AppLimit = 0x140000;
+        internal const int PackageLimit = AppLimit + 16384;
         internal readonly Version Version;
         internal readonly byte[] Bytes;
 
@@ -27,9 +28,14 @@ namespace RaceRig.SimHub
 
         internal static FirmwareImage Open(string filename)
         {
-            if (new FileInfo(filename).Length > AppLimit + 16384)
+            using (var file = File.OpenRead(filename)) return Open(file);
+        }
+
+        internal static FirmwareImage Open(Stream file)
+        {
+            if (file.Length > PackageLimit)
                 throw new InvalidDataException("Firmwarepakken er for stor.");
-            using (var zip = ZipFile.OpenRead(filename))
+            using (var zip = new ZipArchive(file, ZipArchiveMode.Read, true))
             {
                 if (zip.Entries.Count != 2) throw new InvalidDataException("Vælg en RaceRig TFT-firmwarepakke.");
                 byte[] json = Read(zip.GetEntry("firmware.json"), 4096);
